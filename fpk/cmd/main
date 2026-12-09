@@ -1,0 +1,23 @@
+#!/bin/bash
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin${PATH:+:$PATH}
+
+case "${1:-status}" in
+    start|stop)
+        exit 0
+        ;;
+    status)
+        OK=1
+        [ -f /usr/local/lib/mali-g12b/libMali_r44p0_dmaheap.so ] || OK=0
+        [ -f /usr/local/lib/mali-g12b/oes_g12b_enc_shim.so ] || OK=0
+        [ -f /usr/share/vulkan/icd.d/mali_g12b_icd.aarch64.json ] || OK=0
+        [ -c /dev/mali0 ] || OK=0
+        systemctl is-active --quiet mediasrv || OK=0
+        if [ "$OK" = "1" ]; then
+            exit 0
+        fi
+        exit 3
+        ;;
+    *)
+        exit 1
+        ;;
+esac

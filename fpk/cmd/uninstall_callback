@@ -1,0 +1,91 @@
+#!/bin/bash
+# uninstall_callback — OES G12B 影视硬解增强卸载回调（无损还原）
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin${PATH:+:$PATH}
+
+LOG_FILE="${OES_G12B_VK_LOG:-/tmp/oes.g12b-vk-hwaccel.log}"
+PERSIST_LOG="${OES_G12B_VK_PERSIST_LOG:-/var/log/oes-g12b-vk-hwaccel.log}"
+
+log() {
+    local ts
+    ts="$(date +'%F %T')"
+    echo -e "${ts}\t[卸载] $*" | tee -a "$LOG_FILE" 2>/dev/null || true
+    if [ -f "$PERSIST_LOG" ] && [ "$(stat -c%s "$PERSIST_LOG" 2>/dev/null || echo 0)" -gt 2097152 ]; then
+        tail -c 1048576 "$PERSIST_LOG" > "${PERSIST_LOG}.tmp" 2>/dev/null && mv -f "${PERSIST_LOG}.tmp" "$PERSIST_LOG" 2>/dev/null || true
+    fi
+    echo -e "${ts}\t[卸载] $*" >> "$PERSIST_LOG" 2>/dev/null || true
+}
+
+log "uninstall_callback $*"
+
+MALI_DST_DIR="${OES_MALI_DST_DIR:-/usr/local/lib/mali-g12b}"
+BACKUP_DIR="${MALI_DST_DIR}/backups"
+ICD_DST="${OES_ICD_DST:-/usr/share/vulkan/icd.d/mali_g12b_icd.aarch64.json}"
+VERIFY_DST="${OES_VERIFY_DST:-/usr/local/bin/oes-g12b-vk-verify}"
+DROPIN_DIR="${OES_MEDIASRV_DROPIN_DIR:-/etc/systemd/system/mediasrv.service.d}"
+VDEC_CONF="${DROPIN_DIR}/oes-vdec-fix.conf"
+STANDALONE_CONF="${DROPIN_DIR}/z-oes-g12b-vk.conf"
+SKIP_SYSTEMD="${OES_G12B_SKIP_SYSTEMD:-0}"
+
+# 1. 若安装时创建了独立 drop-in，直接移除
+if [ -f "$BACKUP_DIR/created_standalone_dropin" ]; then
+    rm -f "$STANDALONE_CONF" 2>/dev/null && log "已移除独立 drop-in：$STANDALONE_CONF" || true
+fi
+
+# 2. 还原 oes-vdec-fix.conf
+if [ -f "$VDEC_CONF" ]; then
+    if [ -f "$BACKUP_DIR/oes-vdec-fix.conf.orig" ]; then
+        cp -p "$BACKUP_DIR/oes-vdec-fix.conf.orig" "${VDEC_CONF}.new" 2>/dev/null \
+            && mv -f "${VDEC_CONF}.new" "$VDEC_CONF" \
+            && log "已从备份还原：$VDEC_CONF" \
+            || log "警告：从备份还原 $VDEC_CONF 失败"
+    else
+        python3 - "$VDEC_CONF" "${MALI_DST_DIR}/oes_g12b_enc_shim.so" <<'PY' || log "警告：清理 $VDEC_CONF 失败"
+import os, sys
+
+conf_path, shim_path = sys.argv[1], sys.argv[2]
+with open(conf_path, "r", encoding="utf-8") as f:
+    lines = f.read().splitlines()
+
+out = []
+for line in lines:
+    s = line.strip()
+    if s.startswith("Environment=LD_PRELOAD="):
+        val = s.split("Environment=LD_PRELOAD=", 1)[1]
+        parts = [p for p in val.split(":") if p and p != shim_path]
+        if parts:
+            out.append("Environment=LD_PRELOAD=" + ":".join(parts))
+    elif s.startswith("Environment=OES_VDEC_FIX_MAIN10="):
+        continue
+    elif s.startswith("Environment=OES_AVFIX="):
+        out.append("Environment=OES_AVFIX=1")
+    elif s.startswith("Environment=OES_AVFIX_DEPTH="):
+        out.append("Environment=OES_AVFIX_DEPTH=8")
+    elif s.startswith("Environment=OES_AVFIX_HDR10="):
+        out.append("Environment=OES_AVFIX_HDR10=1")
+    else:
+        out.append(line)
+
+tmp = conf_path + ".new"
+with open(tmp, "w", encoding="utf-8") as f:
+    f.write("\n".join(out) + "\n")
+os.replace(tmp, conf_path)
+PY
+        log "已清理 $VDEC_CONF 中的补丁参数并恢复原默认值"
+    fi
+fi
+
+# 3. 清理已部署文件与目录
+rm -f "$ICD_DST" "$VERIFY_DST" 2>/dev/null || true
+rm -rf "$MALI_DST_DIR" 2>/dev/null || true
+log "已清理 $ICD_DST、$VERIFY_DST 与 $MALI_DST_DIR"
+
+# 4. 重载 systemd 并在 mediasrv 运行时重启使回滚生效
+if [ "$SKIP_SYSTEMD" != "1" ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload 2>/dev/null || true
+    if systemctl is-active --quiet mediasrv; then
+        systemctl restart mediasrv 2>/dev/null && log "已重启 mediasrv 使回滚生效" || log "警告：重启 mediasrv 失败"
+    fi
+fi
+
+log "卸载还原完成"
+exit 0

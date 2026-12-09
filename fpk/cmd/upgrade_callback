@@ -1,0 +1,4 @@
+#!/bin/bash
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin${PATH:+:$PATH}
+echo -e "$(date +'%Y/%m/%d %H:%M:%S')\t" "$0" "$@"
+exec "$(dirname "$0")/install_callback" "$@"

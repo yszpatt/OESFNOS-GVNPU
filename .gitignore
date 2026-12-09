@@ -1,0 +1,5 @@
+fpk/app.tgz
+*.new
+*.tmp
+__pycache__/
+.DS_Store

@@ -1,0 +1,221 @@
+#!/bin/bash
+# install_callback — OES G12B 影视硬解增强安装回调（由飞牛应用中心以 root 执行）
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin${PATH:+:$PATH}
+
+LOG_FILE="${OES_G12B_VK_LOG:-/tmp/oes.g12b-vk-hwaccel.log}"
+PERSIST_LOG="${OES_G12B_VK_PERSIST_LOG:-/var/log/oes-g12b-vk-hwaccel.log}"
+
+log() {
+    local ts
+    ts="$(date +'%F %T')"
+    echo -e "${ts}\t[安装] $*" | tee -a "$LOG_FILE" 2>/dev/null || true
+    if [ -f "$PERSIST_LOG" ] && [ "$(stat -c%s "$PERSIST_LOG" 2>/dev/null || echo 0)" -gt 2097152 ]; then
+        tail -c 1048576 "$PERSIST_LOG" > "${PERSIST_LOG}.tmp" 2>/dev/null && mv -f "${PERSIST_LOG}.tmp" "$PERSIST_LOG" 2>/dev/null || true
+    fi
+    echo -e "${ts}\t[安装] $*" >> "$PERSIST_LOG" 2>/dev/null || true
+}
+
+log "install_callback $*"
+
+CMD_DIR="$(cd "$(dirname "$0")" && pwd)"
+APP_DIR="$(cd "$CMD_DIR/.." && pwd)"
+
+MALI_DST_DIR="${OES_MALI_DST_DIR:-/usr/local/lib/mali-g12b}"
+BACKUP_DIR="${MALI_DST_DIR}/backups"
+ICD_DST="${OES_ICD_DST:-/usr/share/vulkan/icd.d/mali_g12b_icd.aarch64.json}"
+VERIFY_DST="${OES_VERIFY_DST:-/usr/local/bin/oes-g12b-vk-verify}"
+DROPIN_DIR="${OES_MEDIASRV_DROPIN_DIR:-/etc/systemd/system/mediasrv.service.d}"
+VDEC_CONF="${DROPIN_DIR}/oes-vdec-fix.conf"
+STANDALONE_CONF="${DROPIN_DIR}/z-oes-g12b-vk.conf"
+MEDIASRV_CONF="${OES_MEDIASRV_CONF:-/usr/trim/etc/mediasrv.conf}"
+SKIP_SYSTEMD="${OES_G12B_SKIP_SYSTEMD:-0}"
+
+# 定位 payload 目录
+PAYLOAD_DIR=""
+for cand in "${TRIM_APPDEST:-}" "$APP_DIR/target" "$APP_DIR/app" "$APP_DIR" "$APP_DIR/target/target"; do
+    [ -n "$cand" ] || continue
+    if [ -f "$cand/lib/libMali_r44p0_dmaheap.so" ]; then
+        PAYLOAD_DIR="$cand"
+        break
+    fi
+done
+
+if [ -z "$PAYLOAD_DIR" ]; then
+    log "错误：未能定位 payload 目录（APP_DIR=$APP_DIR），跳过文件部署"
+    exit 0
+fi
+log "定位 payload 目录：$PAYLOAD_DIR"
+
+mkdir -p "$MALI_DST_DIR" "$BACKUP_DIR" "$(dirname "$ICD_DST")" "$(dirname "$VERIFY_DST")" "$DROPIN_DIR" 2>/dev/null || {
+    log "警告：创建目标目录失败"
+    exit 0
+}
+
+# 原子部署 .so，避免覆盖正在运行的 mediasrv mmap 映射导致 SIGSEGV
+atomic_install() {
+    local mode="$1" src="$2" dst="$3"
+    if [ ! -f "$src" ]; then
+        log "警告：缺少源文件 $src"
+        return 1
+    fi
+    install -m "$mode" "$src" "${dst}.new" && mv -f "${dst}.new" "$dst"
+}
+
+atomic_install 0755 "$PAYLOAD_DIR/lib/libMali_r44p0_dmaheap.so" "$MALI_DST_DIR/libMali_r44p0_dmaheap.so" \
+    && log "已原子部署 $MALI_DST_DIR/libMali_r44p0_dmaheap.so" \
+    || log "警告：部署 libMali_r44p0_dmaheap.so 失败"
+
+atomic_install 0755 "$PAYLOAD_DIR/lib/oes_g12b_enc_shim.so" "$MALI_DST_DIR/oes_g12b_enc_shim.so" \
+    && log "已原子部署 $MALI_DST_DIR/oes_g12b_enc_shim.so" \
+    || log "警告：部署 oes_g12b_enc_shim.so 失败"
+
+if [ -f "$PAYLOAD_DIR/src/oes_g12b_enc_shim.c" ]; then
+    atomic_install 0644 "$PAYLOAD_DIR/src/oes_g12b_enc_shim.c" "$MALI_DST_DIR/oes_g12b_enc_shim.c" \
+        && log "已部署源码参考 $MALI_DST_DIR/oes_g12b_enc_shim.c" || true
+fi
+
+atomic_install 0644 "$PAYLOAD_DIR/icd/mali_g12b_icd.aarch64.json" "$ICD_DST" \
+    && log "已部署 Vulkan ICD：$ICD_DST" \
+    || log "警告：部署 Vulkan ICD 失败"
+
+atomic_install 0755 "$PAYLOAD_DIR/bin/oes-g12b-vk-verify" "$VERIFY_DST" \
+    && log "已部署诊断命令：$VERIFY_DST" \
+    || log "警告：部署诊断命令失败"
+
+# 修改或创建 mediasrv systemd drop-in 配置
+if [ -f "$VDEC_CONF" ]; then
+    if [ ! -f "$BACKUP_DIR/oes-vdec-fix.conf.orig" ] && ! grep -q "oes_g12b_enc_shim.so" "$VDEC_CONF" 2>/dev/null; then
+        cp -p "$VDEC_CONF" "$BACKUP_DIR/oes-vdec-fix.conf.orig" 2>/dev/null \
+            && log "已备份原配置：$BACKUP_DIR/oes-vdec-fix.conf.orig" || true
+    fi
+
+    python3 - "$VDEC_CONF" "${MALI_DST_DIR}/oes_g12b_enc_shim.so" <<'PY' || log "警告：更新 $VDEC_CONF 失败"
+import os, sys
+
+conf_path, shim_path = sys.argv[1], sys.argv[2]
+with open(conf_path, "r", encoding="utf-8") as f:
+    lines = f.read().splitlines()
+
+out = []
+saw_preload = False
+saw_avfix = False
+saw_depth = False
+saw_hdr10 = False
+saw_main10 = any(line.strip().startswith("Environment=OES_VDEC_FIX_MAIN10=") for line in lines)
+
+for line in lines:
+    s = line.strip()
+    if s.startswith("Environment=LD_PRELOAD="):
+        saw_preload = True
+        val = s.split("Environment=LD_PRELOAD=", 1)[1]
+        parts = [p for p in val.split(":") if p and p != shim_path]
+        parts.insert(0, shim_path)
+        out.append("Environment=LD_PRELOAD=" + ":".join(parts))
+    elif s.startswith("Environment=OES_AVFIX="):
+        saw_avfix = True
+        out.append("Environment=OES_AVFIX=0")
+    elif s.startswith("Environment=OES_AVFIX_DEPTH="):
+        saw_depth = True
+        out.append("Environment=OES_AVFIX_DEPTH=10")
+    elif s.startswith("Environment=OES_AVFIX_HDR10="):
+        saw_hdr10 = True
+        out.append("Environment=OES_AVFIX_HDR10=0")
+    elif s.startswith("Environment=OES_VDEC_FIX_MAIN10="):
+        out.append("Environment=OES_VDEC_FIX_MAIN10=0")
+    else:
+        out.append(line)
+        if not saw_main10 and s == "Environment=OES_VDEC_FIX_SMOOTH=1":
+            out.append("Environment=OES_VDEC_FIX_MAIN10=0")
+            saw_main10 = True
+
+if not saw_preload:
+    out.append(f"Environment=LD_PRELOAD={shim_path}")
+if not saw_main10:
+    out.append("Environment=OES_VDEC_FIX_MAIN10=0")
+if not saw_avfix:
+    out.append("Environment=OES_AVFIX=0")
+if not saw_depth:
+    out.append("Environment=OES_AVFIX_DEPTH=10")
+if not saw_hdr10:
+    out.append("Environment=OES_AVFIX_HDR10=0")
+
+tmp = conf_path + ".new"
+with open(tmp, "w", encoding="utf-8") as f:
+    f.write("\n".join(out) + "\n")
+os.replace(tmp, conf_path)
+PY
+    log "已更新 systemd drop-in：$VDEC_CONF"
+else
+    cat > "${STANDALONE_CONF}.new" <<EOF
+[Service]
+Environment=LD_PRELOAD=${MALI_DST_DIR}/oes_g12b_enc_shim.so
+Environment=OES_AVFIX=0
+Environment=OES_VDEC_FIX_MAIN10=0
+EOF
+    mv -f "${STANDALONE_CONF}.new" "$STANDALONE_CONF"
+    chmod 0644 "$STANDALONE_CONF"
+    touch "$BACKUP_DIR/created_standalone_dropin"
+    log "未发现 oes-vdec-fix.conf，已创建独立 drop-in：$STANDALONE_CONF"
+fi
+
+# 开启 mediasrv GPU 配置
+if [ -f "$MEDIASRV_CONF" ]; then
+    if [ ! -f "$BACKUP_DIR/mediasrv.conf.orig" ]; then
+        cp -p "$MEDIASRV_CONF" "$BACKUP_DIR/mediasrv.conf.orig" 2>/dev/null \
+            && log "已备份 mediasrv.conf：$BACKUP_DIR/mediasrv.conf.orig" || true
+    fi
+
+    python3 - "$MEDIASRV_CONF" <<'PY' || log "警告：更新 $MEDIASRV_CONF 失败"
+import json, os, sys
+
+p = sys.argv[1]
+try:
+    with open(p, "r", encoding="utf-8") as f:
+        d = json.load(f)
+except Exception:
+    d = {}
+
+if not isinstance(d, dict):
+    d = {}
+
+gpu = d.get("gpu")
+if not isinstance(gpu, dict):
+    gpu = {}
+gpu["enable"] = True
+gpu["selectedGpuSequence"] = 1
+if "selectedGpuList" in gpu:
+    sgl = gpu["selectedGpuList"]
+    if not (isinstance(sgl, list) and all(isinstance(x, dict) for x in sgl)):
+        del gpu["selectedGpuList"]
+d["gpu"] = gpu
+
+tmp = p + ".new"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(d, f, separators=(",", ":"))
+os.replace(tmp, p)
+PY
+    log "已更新 GPU 配置：$MEDIASRV_CONF"
+else
+    log "提示：未找到 $MEDIASRV_CONF，跳过 GPU 配置修改"
+fi
+
+# 重新加载并重启相关服务（免重启生效）
+if [ "$SKIP_SYSTEMD" != "1" ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload 2>/dev/null || log "警告：systemctl daemon-reload 返回非零"
+    if systemctl cat oes-venc-enc.service >/dev/null 2>&1; then
+        if systemctl is-active --quiet oes-venc-enc || systemctl is-enabled --quiet oes-venc-enc 2>/dev/null; then
+            systemctl restart oes-venc-enc 2>/dev/null && log "已重启 oes-venc-enc" || log "警告：重启 oes-venc-enc 失败"
+            sleep 2
+        fi
+    fi
+    if systemctl cat mediasrv.service >/dev/null 2>&1; then
+        systemctl restart mediasrv 2>/dev/null && log "已重启 mediasrv" || log "警告：重启 mediasrv 失败"
+        sleep 3
+        log "服务状态：oes-venc-enc=$(systemctl is-active oes-venc-enc 2>/dev/null || echo unknown) mediasrv=$(systemctl is-active mediasrv 2>/dev/null || echo unknown)"
+    else
+        log "提示：未发现 mediasrv.service，跳过重启"
+    fi
+fi
+
+log "安装收尾完成（无需重启设备；可执行 sudo oes-g12b-vk-verify 查看状态）"
+exit 0

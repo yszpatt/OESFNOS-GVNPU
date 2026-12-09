@@ -1,0 +1,5 @@
+b2cf87fb840ac2158c0bacc4db3d8f62228e291ce2b91ef8821b1aaffe6fa2db  oes-g12b-vk-hwaccel.v1.0.0.fpk
+#82cfedb0987ec13573ec4c25330b4627c9543b8a994886e1c2d1b62d5a9966c1  lib/libMali_r44p0_dmaheap.so
+#ea4c485913e0ef2f70afbe1bf6eaf9a12279e30259022b2cd664a184cc592277  lib/oes_g12b_enc_shim.so
+#b3eaedc901c56b8f5416d3f23ad0772d4be9b2ff530e71de0e1a58adce9a0e49  icd/mali_g12b_icd.aarch64.json
+#c985f9ea25e189668a77b4d1c762125981c2a01c22098561143b8655d0499a92  bin/oes-g12b-vk-verify

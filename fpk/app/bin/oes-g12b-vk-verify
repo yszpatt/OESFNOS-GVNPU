@@ -1,0 +1,103 @@
+#!/bin/bash
+# oes-g12b-vk-verify — OES G12B Vulkan 影视硬解增强诊断与重打补丁工具
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin${PATH:+:$PATH}
+
+if [ "${1:-}" = "--reapply" ]; then
+    CB="/var/apps/oes.g12b-vk-hwaccel/cmd/install_callback"
+    if [ ! -x "$CB" ]; then
+        echo "错误：未找到安装回调 $CB（请确认应用已通过飞牛应用中心安装）" >&2
+        exit 1
+    fi
+    if [ "$(id -u)" -ne 0 ]; then
+        echo "错误：--reapply 需要 root 权限，请使用 sudo oes-g12b-vk-verify --reapply" >&2
+        exit 1
+    fi
+    exec "$CB"
+fi
+
+echo "=== OES G12B Vulkan 硬解增强状态诊断 ==="
+echo "内核: $(uname -r)"
+echo ""
+
+echo "=== 1. 关键设备节点 ==="
+for dev in /dev/mali0 /dev/video26 /dev/video0 /dev/dma_heap/default_cma_region; do
+    if [ -e "$dev" ]; then
+        ls -l "$dev"
+    else
+        echo "[缺失] $dev"
+    fi
+done
+echo ""
+
+echo "=== 2. 部署文件与 Vulkan ICD ==="
+for f in \
+    /usr/local/lib/mali-g12b/libMali_r44p0_dmaheap.so \
+    /usr/local/lib/mali-g12b/oes_g12b_enc_shim.so \
+    /usr/share/vulkan/icd.d/mali_g12b_icd.aarch64.json \
+    /usr/local/bin/oes-g12b-vk-verify; do
+    if [ -e "$f" ]; then
+        ls -lh "$f"
+    else
+        echo "[缺失] $f"
+    fi
+done
+if [ -f /usr/share/vulkan/icd.d/mali_g12b_icd.aarch64.json ]; then
+    cat /usr/share/vulkan/icd.d/mali_g12b_icd.aarch64.json
+fi
+echo ""
+
+echo "=== 3. Vulkan 驱动探测 ==="
+if command -v vulkaninfo >/dev/null 2>&1; then
+    VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/mali_g12b_icd.aarch64.json \
+    VK_DRIVER_FILES=/usr/share/vulkan/icd.d/mali_g12b_icd.aarch64.json \
+    vulkaninfo --summary 2>&1 | grep -E "apiVersion|driverVersion|driverID|deviceName|deviceType|ERROR|WARNING" | head -n 20 || true
+else
+    echo "提示：系统未安装 vulkaninfo，跳过 CLI 探测"
+fi
+echo ""
+
+echo "=== 4. mediasrv drop-in 与 GPU 配置 ==="
+for cfg in \
+    /etc/systemd/system/mediasrv.service.d/oes-vdec-fix.conf \
+    /etc/systemd/system/mediasrv.service.d/z-oes-g12b-vk.conf; do
+    if [ -f "$cfg" ]; then
+        echo "--- $cfg ---"
+        grep -n -E "LD_PRELOAD|OES_AVFIX|OES_VDEC_FIX_MAIN10" "$cfg" || true
+    fi
+done
+if [ -f /usr/trim/etc/mediasrv.conf ]; then
+    echo "--- /usr/trim/etc/mediasrv.conf ---"
+    cat /usr/trim/etc/mediasrv.conf
+    echo ""
+else
+    echo "[提示] 未找到 /usr/trim/etc/mediasrv.conf"
+fi
+echo ""
+
+echo "=== 5. 服务状态与关键日志 ==="
+echo "oes-venc-enc: $(systemctl is-active oes-venc-enc 2>/dev/null || echo unknown)"
+echo "mediasrv:     $(systemctl is-active mediasrv 2>/dev/null || echo unknown)"
+if [ -f /usr/trim/logs/mediasrv.log ]; then
+    echo "--- mediasrv.log 最近启动/能力行 ---"
+    grep -E "version |v4l2 mem2mem in working|gpu in working|gpu enable:|gpu not working|G12B pipeline" /usr/trim/logs/mediasrv.log | tail -n 12 || true
+fi
+if [ -f /var/log/oes-mediasrv-hdr.log ]; then
+    echo "--- /var/log/oes-mediasrv-hdr.log 最近 shim 日志 ---"
+    grep -E "g12b-enc-shim|Unsupported pixel format" /var/log/oes-mediasrv-hdr.log | tail -n 10 || true
+fi
+echo ""
+
+PASS=1
+[ -f /usr/local/lib/mali-g12b/libMali_r44p0_dmaheap.so ] || PASS=0
+[ -f /usr/local/lib/mali-g12b/oes_g12b_enc_shim.so ] || PASS=0
+[ -f /usr/share/vulkan/icd.d/mali_g12b_icd.aarch64.json ] || PASS=0
+[ -c /dev/mali0 ] || PASS=0
+systemctl is-active --quiet mediasrv || PASS=0
+
+if [ "$PASS" = "1" ]; then
+    echo "结论: PASS（组件部署完整且 mediasrv 运行中）"
+    exit 0
+else
+    echo "结论: WARN/FAIL（部分组件缺失或 mediasrv 未运行，请检查上方输出）"
+    exit 1
+fi
